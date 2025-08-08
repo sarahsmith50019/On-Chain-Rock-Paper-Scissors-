@@ -13,6 +13,10 @@
 (define-constant ERR-REVEAL-TIMEOUT (err u110))
 (define-constant ERR-BOTH-PLAYERS-SAME (err u111))
 
+(define-constant OUTCOME-WIN u1)
+(define-constant OUTCOME-LOSS u2)
+(define-constant OUTCOME-TIE u3)
+
 (define-constant ROCK u1)
 (define-constant PAPER u2)
 (define-constant SCISSORS u3)
@@ -24,6 +28,20 @@
 (define-constant REVEAL-TIMEOUT u100)
 
 (define-data-var game-counter uint u0)
+(define-data-var total-players uint u0)
+
+(define-map player-stats principal {
+  total-games: uint,
+  wins: uint,
+  losses: uint,
+  ties: uint,
+  skill-rating: uint,
+  total-staked: uint,
+  total-won: uint,
+  joined-at: uint
+})
+
+(define-map leaderboard uint principal)
 
 (define-map games uint {
   player1: principal,
@@ -161,6 +179,7 @@
                       (get player2 game)
                       CONTRACT-OWNER))))
       (try! (as-contract (stx-transfer? (* (get stake game) u2) tx-sender winner)))
+      (unwrap-panic (update-player-stats (get player1 game) (get player2 game) (some winner) (get stake game)))
       (map-set games game-id (merge game { 
         phase: PHASE-FINISHED,
         winner: (some winner)
@@ -187,6 +206,7 @@
           )
         )
         
+        (unwrap-panic (update-player-stats (get player1 game) (get player2 game) winner (get stake game)))
         (map-set games game-id (merge game { 
           phase: PHASE-FINISHED,
           winner: winner
@@ -209,6 +229,88 @@
   )
 )
 
+(define-private (update-player-stats (player1 principal) (player2 principal) (winner (optional principal)) (stake uint))
+  (begin
+    (register-player-if-new player1)
+    (register-player-if-new player2)
+    
+    (let ((player1-stats (unwrap-panic (map-get? player-stats player1)))
+          (player2-stats (unwrap-panic (map-get? player-stats player2))))
+      
+      (if (is-some winner)
+        (if (is-eq (unwrap-panic winner) player1)
+          (begin
+            (map-set player-stats player1 (merge player1-stats {
+              total-games: (+ (get total-games player1-stats) u1),
+              wins: (+ (get wins player1-stats) u1),
+              skill-rating: (+ (get skill-rating player1-stats) u10),
+              total-staked: (+ (get total-staked player1-stats) stake),
+              total-won: (+ (get total-won player1-stats) (* stake u2))
+            }))
+            (map-set player-stats player2 (merge player2-stats {
+              total-games: (+ (get total-games player2-stats) u1),
+              losses: (+ (get losses player2-stats) u1),
+              skill-rating: (if (>= (get skill-rating player2-stats) u5) 
+                             (- (get skill-rating player2-stats) u5) u0),
+              total-staked: (+ (get total-staked player2-stats) stake)
+            }))
+          )
+          (begin
+            (map-set player-stats player2 (merge player2-stats {
+              total-games: (+ (get total-games player2-stats) u1),
+              wins: (+ (get wins player2-stats) u1),
+              skill-rating: (+ (get skill-rating player2-stats) u10),
+              total-staked: (+ (get total-staked player2-stats) stake),
+              total-won: (+ (get total-won player2-stats) (* stake u2))
+            }))
+            (map-set player-stats player1 (merge player1-stats {
+              total-games: (+ (get total-games player1-stats) u1),
+              losses: (+ (get losses player1-stats) u1),
+              skill-rating: (if (>= (get skill-rating player1-stats) u5) 
+                             (- (get skill-rating player1-stats) u5) u0),
+              total-staked: (+ (get total-staked player1-stats) stake)
+            }))
+          )
+        )
+        (begin
+          (map-set player-stats player1 (merge player1-stats {
+            total-games: (+ (get total-games player1-stats) u1),
+            ties: (+ (get ties player1-stats) u1),
+            skill-rating: (+ (get skill-rating player1-stats) u2),
+            total-staked: (+ (get total-staked player1-stats) stake)
+          }))
+          (map-set player-stats player2 (merge player2-stats {
+            total-games: (+ (get total-games player2-stats) u1),
+            ties: (+ (get ties player2-stats) u1),
+            skill-rating: (+ (get skill-rating player2-stats) u2),
+            total-staked: (+ (get total-staked player2-stats) stake)
+          }))
+        )
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-private (register-player-if-new (player principal))
+  (if (is-none (map-get? player-stats player))
+    (begin
+      (map-set player-stats player {
+        total-games: u0,
+        wins: u0,
+        losses: u0,
+        ties: u0,
+        skill-rating: u1000,
+        total-staked: u0,
+        total-won: u0,
+        joined-at: stacks-block-height
+      })
+      (var-set total-players (+ (var-get total-players) u1))
+    )
+    true
+  )
+)
+
 (define-read-only (get-game (game-id uint))
   (map-get? games game-id)
 )
@@ -223,4 +325,50 @@
 
 (define-read-only (hash-choice (choice uint) (secret (buff 32)))
   (sha256 (concat (unwrap-panic (to-consensus-buff? choice)) secret))
+)
+
+(define-read-only (get-player-stats (player principal))
+  (map-get? player-stats player)
+)
+
+(define-read-only (get-player-win-rate (player principal))
+  (match (map-get? player-stats player)
+    stats (if (> (get total-games stats) u0)
+            (some (/ (* (get wins stats) u10000) (get total-games stats)))
+            (some u0))
+    none
+  )
+)
+
+(define-read-only (get-player-ranking (player principal))
+  (match (map-get? player-stats player)
+    stats (some (calculate-player-rank (get skill-rating stats)))
+    none
+  )
+)
+
+(define-read-only (get-total-players)
+  (var-get total-players)
+)
+
+(define-read-only (get-leaderboard-at (rank uint))
+  (map-get? leaderboard rank)
+)
+
+(define-private (calculate-player-rank (skill-rating uint))
+  (if (>= skill-rating u2000) u1
+    (if (>= skill-rating u1500) u2
+      (if (>= skill-rating u1200) u3
+        (if (>= skill-rating u1000) u4
+          (if (>= skill-rating u800) u5
+            (if (>= skill-rating u600) u6
+              (if (>= skill-rating u400) u7
+                u8
+              )
+            )
+          )
+        )
+      )
+    )
+  )
 )
