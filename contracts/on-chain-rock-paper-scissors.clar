@@ -27,7 +27,17 @@
 
 (define-constant REVEAL-TIMEOUT u100)
 
+(define-constant EVENT-GAME-CREATED u1)
+(define-constant EVENT-GAME-JOINED u2)
+(define-constant EVENT-CHOICE-COMMITTED u3)
+(define-constant EVENT-CHOICE-REVEALED u4)
+(define-constant EVENT-GAME-FINISHED u5)
+(define-constant EVENT-TIMEOUT-CLAIMED u6)
+(define-constant EVENT-PLAYER-REGISTERED u7)
+(define-constant EVENT-STATS-UPDATED u8)
+
 (define-data-var game-counter uint u0)
+(define-data-var event-counter uint u0)
 (define-data-var total-players uint u0)
 
 (define-map player-stats principal {
@@ -42,6 +52,17 @@
 })
 
 (define-map leaderboard uint principal)
+
+(define-map events uint {
+  event-type: uint,
+  block-height: uint,
+  game-id: (optional uint),
+  player: (optional principal),
+  player2: (optional principal),
+  data1: (optional uint),
+  data2: (optional uint),
+  data3: (optional uint)
+})
 
 (define-map games uint {
   player1: principal,
@@ -84,6 +105,7 @@
       (unwrap-panic (as-max-len? (append (default-to (list) (map-get? player-games tx-sender)) game-id) u100)))
     (map-set player-games player2
       (unwrap-panic (as-max-len? (append (default-to (list) (map-get? player-games player2)) game-id) u100)))
+    (emit-event EVENT-GAME-CREATED (some game-id) (some tx-sender) (some player2) (some stake) none none)
     (ok game-id)
   )
 )
@@ -94,6 +116,7 @@
     (asserts! (is-eq (get phase game) PHASE-COMMITMENT) ERR-INVALID-PHASE)
     (asserts! (>= (stx-get-balance tx-sender) (get stake game)) ERR-INSUFFICIENT-STAKE)
     (try! (stx-transfer? (get stake game) tx-sender (as-contract tx-sender)))
+    (emit-event EVENT-GAME-JOINED (some game-id) (some tx-sender) (some (get player1 game)) (some (get stake game)) none none)
     (ok true)
   )
 )
@@ -127,6 +150,7 @@
         )
       )
     )
+    (emit-event EVENT-CHOICE-COMMITTED (some game-id) (some tx-sender) none none none none)
     (ok true)
   )
 )
@@ -157,6 +181,7 @@
         )
       )
       
+      (emit-event EVENT-CHOICE-REVEALED (some game-id) (some tx-sender) none (some choice) none none)
       (let ((updated-game (unwrap-panic (map-get? games game-id))))
         (if (and (get revealed1 updated-game) (get revealed2 updated-game))
           (finalize-game game-id)
@@ -184,6 +209,7 @@
         phase: PHASE-FINISHED,
         winner: (some winner)
       }))
+      (emit-event EVENT-TIMEOUT-CLAIMED (some game-id) (some tx-sender) (some winner) (some (get stake game)) none none)
       (ok true)
     )
   )
@@ -207,6 +233,7 @@
         )
         
         (unwrap-panic (update-player-stats (get player1 game) (get player2 game) winner (get stake game)))
+        (emit-event EVENT-GAME-FINISHED (some game-id) winner none (some stake) (get choice1 game) (get choice2 game))
         (map-set games game-id (merge game { 
           phase: PHASE-FINISHED,
           winner: winner
@@ -306,6 +333,8 @@
         joined-at: stacks-block-height
       })
       (var-set total-players (+ (var-get total-players) u1))
+      (emit-event EVENT-PLAYER-REGISTERED none (some player) none none none none)
+      true
     )
     true
   )
@@ -364,6 +393,60 @@
             (if (>= skill-rating u600) u6
               (if (>= skill-rating u400) u7
                 u8
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+)
+
+(define-private (emit-event (event-type uint) (game-id (optional uint)) (player (optional principal)) (player2 (optional principal)) (data1 (optional uint)) (data2 (optional uint)) (data3 (optional uint)))
+  (let ((event-id (+ (var-get event-counter) u1)))
+    (map-set events event-id {
+      event-type: event-type,
+      block-height: stacks-block-height,
+      game-id: game-id,
+      player: player,
+      player2: player2,
+      data1: data1,
+      data2: data2,
+      data3: data3
+    })
+    (var-set event-counter event-id)
+    event-id
+  )
+)
+
+(define-read-only (get-event (event-id uint))
+  (map-get? events event-id)
+)
+
+(define-read-only (get-event-count)
+  (var-get event-counter)
+)
+
+(define-read-only (get-latest-event)
+  (let ((latest-id (var-get event-counter)))
+    (if (> latest-id u0)
+      (map-get? events latest-id)
+      none
+    )
+  )
+)
+
+(define-read-only (get-event-type-name (event-type uint))
+  (if (is-eq event-type EVENT-GAME-CREATED) "game-created"
+    (if (is-eq event-type EVENT-GAME-JOINED) "game-joined"
+      (if (is-eq event-type EVENT-CHOICE-COMMITTED) "choice-committed"
+        (if (is-eq event-type EVENT-CHOICE-REVEALED) "choice-revealed"
+          (if (is-eq event-type EVENT-GAME-FINISHED) "game-finished"
+            (if (is-eq event-type EVENT-TIMEOUT-CLAIMED) "timeout-claimed"
+              (if (is-eq event-type EVENT-PLAYER-REGISTERED) "player-registered"
+                (if (is-eq event-type EVENT-STATS-UPDATED) "stats-updated"
+                  "unknown"
+                )
               )
             )
           )
