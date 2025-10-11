@@ -12,6 +12,11 @@
 (define-constant ERR-INSUFFICIENT-STAKE (err u109))
 (define-constant ERR-REVEAL-TIMEOUT (err u110))
 (define-constant ERR-BOTH-PLAYERS-SAME (err u111))
+(define-constant ERR-CHALLENGE-NOT-FOUND (err u112))
+(define-constant ERR-CHALLENGE-EXPIRED (err u113))
+(define-constant ERR-CHALLENGE-ALREADY-ACCEPTED (err u114))
+(define-constant ERR-INVALID-SKILL-RANGE (err u115))
+(define-constant ERR-SKILL-MISMATCH (err u116))
 
 (define-constant OUTCOME-WIN u1)
 (define-constant OUTCOME-LOSS u2)
@@ -26,6 +31,11 @@
 (define-constant PHASE-FINISHED u3)
 
 (define-constant REVEAL-TIMEOUT u100)
+(define-constant CHALLENGE-TIMEOUT u1000)
+
+(define-constant CHALLENGE-STATUS-OPEN u1)
+(define-constant CHALLENGE-STATUS-ACCEPTED u2)
+(define-constant CHALLENGE-STATUS-CANCELLED u3)
 
 (define-constant EVENT-GAME-CREATED u1)
 (define-constant EVENT-GAME-JOINED u2)
@@ -39,6 +49,7 @@
 (define-data-var game-counter uint u0)
 (define-data-var event-counter uint u0)
 (define-data-var total-players uint u0)
+(define-data-var challenge-counter uint u0)
 
 (define-map player-stats principal {
   total-games: uint,
@@ -52,6 +63,19 @@
 })
 
 (define-map leaderboard uint principal)
+
+(define-map challenges uint {
+  challenger: principal,
+  stake: uint,
+  min-skill-rating: uint,
+  max-skill-rating: uint,
+  status: uint,
+  created-at: uint,
+  accepted-by: (optional principal),
+  game-id: (optional uint)
+})
+
+(define-map open-challenges-list uint (list 50 uint))
 
 (define-map events uint {
   event-type: uint,
@@ -212,6 +236,98 @@
       (emit-event EVENT-TIMEOUT-CLAIMED (some game-id) (some tx-sender) (some winner) (some (get stake game)) none none)
       (ok true)
     )
+  )
+)
+
+(define-public (create-open-challenge (stake uint) (min-skill-rating uint) (max-skill-rating uint))
+  (let ((challenge-id (+ (var-get challenge-counter) u1)))
+    (asserts! (<= min-skill-rating max-skill-rating) ERR-INVALID-SKILL-RANGE)
+    (asserts! (>= (stx-get-balance tx-sender) stake) ERR-INSUFFICIENT-STAKE)
+    (try! (stx-transfer? stake tx-sender (as-contract tx-sender)))
+    (map-set challenges challenge-id {
+      challenger: tx-sender,
+      stake: stake,
+      min-skill-rating: min-skill-rating,
+      max-skill-rating: max-skill-rating,
+      status: CHALLENGE-STATUS-OPEN,
+      created-at: stacks-block-height,
+      accepted-by: none,
+      game-id: none
+    })
+    (var-set challenge-counter challenge-id)
+    (add-to-open-challenges challenge-id)
+    (ok challenge-id)
+  )
+)
+
+(define-public (accept-challenge (challenge-id uint))
+  (let ((challenge (unwrap! (map-get? challenges challenge-id) ERR-CHALLENGE-NOT-FOUND)))
+    (asserts! (is-eq (get status challenge) CHALLENGE-STATUS-OPEN) ERR-CHALLENGE-ALREADY-ACCEPTED)
+    (asserts! (not (is-eq tx-sender (get challenger challenge))) ERR-BOTH-PLAYERS-SAME)
+    (asserts! (<= (- stacks-block-height (get created-at challenge)) CHALLENGE-TIMEOUT) ERR-CHALLENGE-EXPIRED)
+    
+    (let ((acceptor-stats (default-to {
+            total-games: u0,
+            wins: u0,
+            losses: u0,
+            ties: u0,
+            skill-rating: u1000,
+            total-staked: u0,
+            total-won: u0,
+            joined-at: stacks-block-height
+          } (map-get? player-stats tx-sender))))
+      (asserts! (and (>= (get skill-rating acceptor-stats) (get min-skill-rating challenge))
+                     (<= (get skill-rating acceptor-stats) (get max-skill-rating challenge)))
+                ERR-SKILL-MISMATCH)
+      
+      (asserts! (>= (stx-get-balance tx-sender) (get stake challenge)) ERR-INSUFFICIENT-STAKE)
+      (try! (stx-transfer? (get stake challenge) tx-sender (as-contract tx-sender)))
+      
+      (let ((game-id (+ (var-get game-counter) u1)))
+        (map-set games game-id {
+          player1: (get challenger challenge),
+          player2: tx-sender,
+          stake: (get stake challenge),
+          phase: PHASE-COMMITMENT,
+          winner: none,
+          created-at: stacks-block-height,
+          commitment1: none,
+          commitment2: none,
+          choice1: none,
+          choice2: none,
+          revealed1: false,
+          revealed2: false
+        })
+        (var-set game-counter game-id)
+        (map-set player-games (get challenger challenge)
+          (unwrap-panic (as-max-len? (append (default-to (list) (map-get? player-games (get challenger challenge))) game-id) u100)))
+        (map-set player-games tx-sender
+          (unwrap-panic (as-max-len? (append (default-to (list) (map-get? player-games tx-sender)) game-id) u100)))
+        
+        (map-set challenges challenge-id (merge challenge {
+          status: CHALLENGE-STATUS-ACCEPTED,
+          accepted-by: (some tx-sender),
+          game-id: (some game-id)
+        }))
+        (remove-from-open-challenges challenge-id)
+        (emit-event EVENT-GAME-CREATED (some game-id) (some (get challenger challenge)) (some tx-sender) (some (get stake challenge)) none none)
+        (ok game-id)
+      )
+    )
+  )
+)
+
+(define-public (cancel-challenge (challenge-id uint))
+  (let ((challenge (unwrap! (map-get? challenges challenge-id) ERR-CHALLENGE-NOT-FOUND)))
+    (asserts! (is-eq tx-sender (get challenger challenge)) ERR-UNAUTHORIZED)
+    (asserts! (is-eq (get status challenge) CHALLENGE-STATUS-OPEN) ERR-CHALLENGE-ALREADY-ACCEPTED)
+    
+    (try! (as-contract (stx-transfer? (get stake challenge) tx-sender (get challenger challenge))))
+    (map-set challenges challenge-id (merge challenge {
+      status: CHALLENGE-STATUS-CANCELLED
+    }))
+    (remove-from-open-challenges challenge-id)
+    (ok true)
   )
 )
 
@@ -453,5 +569,33 @@
         )
       )
     )
+  )
+)
+
+(define-private (add-to-open-challenges (challenge-id uint))
+  true
+)
+
+(define-private (remove-from-open-challenges (challenge-id uint))
+  true
+)
+
+(define-read-only (get-challenge (challenge-id uint))
+  (map-get? challenges challenge-id)
+)
+
+
+
+(define-read-only (get-challenge-count)
+  (var-get challenge-counter)
+)
+
+(define-read-only (is-challenge-valid (challenge-id uint) (player-skill uint))
+  (match (map-get? challenges challenge-id)
+    challenge (and (is-eq (get status challenge) CHALLENGE-STATUS-OPEN)
+                   (>= player-skill (get min-skill-rating challenge))
+                   (<= player-skill (get max-skill-rating challenge))
+                   (<= (- stacks-block-height (get created-at challenge)) CHALLENGE-TIMEOUT))
+    false
   )
 )
