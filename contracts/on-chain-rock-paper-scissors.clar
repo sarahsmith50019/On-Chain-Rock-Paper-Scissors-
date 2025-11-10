@@ -239,6 +239,23 @@
   )
 )
 
+(define-public (forfeit-game (game-id uint))
+  (let ((game (unwrap! (map-get? games game-id) ERR-GAME-NOT-FOUND)))
+    (asserts! (is-eq (get phase game) PHASE-REVEAL) ERR-INVALID-PHASE)
+    (asserts! (or (is-eq tx-sender (get player1 game)) (is-eq tx-sender (get player2 game))) ERR-UNAUTHORIZED)
+    (let ((opponent (if (is-eq tx-sender (get player1 game)) (get player2 game) (get player1 game))))
+      (try! (as-contract (stx-transfer? (* (get stake game) u2) tx-sender opponent)))
+      (unwrap-panic (update-player-stats (get player1 game) (get player2 game) (some opponent) (get stake game)))
+      (map-set games game-id (merge game {
+        phase: PHASE-FINISHED,
+        winner: (some opponent)
+      }))
+      (emit-event EVENT-GAME-FINISHED (some game-id) (some opponent) none (some (get stake game)) (get choice1 game) (get choice2 game))
+      (ok true)
+    )
+  )
+)
+
 (define-public (create-open-challenge (stake uint) (min-skill-rating uint) (max-skill-rating uint))
   (let ((challenge-id (+ (var-get challenge-counter) u1)))
     (asserts! (<= min-skill-rating max-skill-rating) ERR-INVALID-SKILL-RANGE)
