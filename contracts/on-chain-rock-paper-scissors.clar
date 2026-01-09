@@ -105,6 +105,8 @@
 
 (define-map player-games principal (list 100 uint))
 
+(define-map player-events principal (list 200 uint))
+
 (define-public (create-game (player2 principal) (stake uint))
   (let ((game-id (+ (var-get game-counter) u1)))
     (asserts! (not (is-eq tx-sender player2)) ERR-BOTH-PLAYERS-SAME)
@@ -548,12 +550,26 @@
       data3: data3
     })
     (var-set event-counter event-id)
+    (if (is-some player)
+      (map-set player-events (unwrap-panic player)
+        (unwrap-panic (as-max-len? (append (default-to (list) (map-get? player-events (unwrap-panic player))) event-id) u200)))
+      true
+    )
+    (if (is-some player2)
+      (map-set player-events (unwrap-panic player2)
+        (unwrap-panic (as-max-len? (append (default-to (list) (map-get? player-events (unwrap-panic player2))) event-id) u200)))
+      true
+    )
     event-id
   )
 )
 
 (define-read-only (get-event (event-id uint))
   (map-get? events event-id)
+)
+
+(define-read-only (get-events-for-player (player principal))
+  (default-to (list) (map-get? player-events player))
 )
 
 (define-read-only (get-event-count)
