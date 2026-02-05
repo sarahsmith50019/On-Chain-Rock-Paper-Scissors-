@@ -17,10 +17,12 @@
 (define-constant ERR-CHALLENGE-ALREADY-ACCEPTED (err u114))
 (define-constant ERR-INVALID-SKILL-RANGE (err u115))
 (define-constant ERR-SKILL-MISMATCH (err u116))
+(define-constant ERR-GAME-NOT-STALE (err u117))
 
 (define-constant OUTCOME-WIN u1)
 (define-constant OUTCOME-LOSS u2)
 (define-constant OUTCOME-TIE u3)
+(define-constant PHASE-CANCELLED u4)
 
 (define-constant ROCK u1)
 (define-constant PAPER u2)
@@ -32,6 +34,7 @@
 
 (define-constant REVEAL-TIMEOUT u100)
 (define-constant CHALLENGE-TIMEOUT u1000)
+(define-constant GAME-STALE-TIMEOUT u144)
 
 (define-constant CHALLENGE-STATUS-OPEN u1)
 (define-constant CHALLENGE-STATUS-ACCEPTED u2)
@@ -45,6 +48,7 @@
 (define-constant EVENT-TIMEOUT-CLAIMED u6)
 (define-constant EVENT-PLAYER-REGISTERED u7)
 (define-constant EVENT-STATS-UPDATED u8)
+(define-constant EVENT-GAME-CANCELLED u9)
 
 (define-data-var game-counter uint u0)
 (define-data-var event-counter uint u0)
@@ -100,7 +104,8 @@
   choice1: (optional uint),
   choice2: (optional uint),
   revealed1: bool,
-  revealed2: bool
+  revealed2: bool,
+  p2-joined: bool
 })
 
 (define-map player-games principal (list 100 uint))
@@ -124,7 +129,8 @@
       choice1: none,
       choice2: none,
       revealed1: false,
-      revealed2: false
+      revealed2: false,
+      p2-joined: false
     })
     (var-set game-counter game-id)
     (map-set player-games tx-sender 
@@ -142,6 +148,7 @@
     (asserts! (is-eq (get phase game) PHASE-COMMITMENT) ERR-INVALID-PHASE)
     (asserts! (>= (stx-get-balance tx-sender) (get stake game)) ERR-INSUFFICIENT-STAKE)
     (try! (stx-transfer? (get stake game) tx-sender (as-contract tx-sender)))
+    (map-set games game-id (merge game { p2-joined: true }))
     (emit-event EVENT-GAME-JOINED (some game-id) (some tx-sender) (some (get player1 game)) (some (get stake game)) none none)
     (ok true)
   )
@@ -315,7 +322,8 @@
           choice1: none,
           choice2: none,
           revealed1: false,
-          revealed2: false
+          revealed2: false,
+          p2-joined: true
         })
         (var-set game-counter game-id)
         (map-set player-games (get challenger challenge)
@@ -346,6 +354,33 @@
       status: CHALLENGE-STATUS-CANCELLED
     }))
     (remove-from-open-challenges challenge-id)
+    (ok true)
+  )
+)
+
+(define-public (cancel-stale-game (game-id uint))
+  (let ((game (unwrap! (map-get? games game-id) ERR-GAME-NOT-FOUND)))
+    (asserts! (is-eq (get phase game) PHASE-COMMITMENT) ERR-INVALID-PHASE)
+    (asserts! (> (- stacks-block-height (get created-at game)) GAME-STALE-TIMEOUT) ERR-GAME-NOT-STALE)
+    (asserts! (or (is-eq tx-sender (get player1 game)) (is-eq tx-sender (get player2 game))) ERR-UNAUTHORIZED)
+    
+    (if (get p2-joined game)
+      (begin
+        ;; Both joined, refund both
+        (try! (as-contract (stx-transfer? (get stake game) tx-sender (get player1 game))))
+        (try! (as-contract (stx-transfer? (get stake game) tx-sender (get player2 game))))
+      )
+      (begin
+        ;; Only P1 joined (P1 is always the creator in create-game scenario)
+        (try! (as-contract (stx-transfer? (get stake game) tx-sender (get player1 game))))
+      )
+    )
+    
+    (map-set games game-id (merge game { 
+      phase: PHASE-CANCELLED,
+      winner: none
+    }))
+    (emit-event EVENT-GAME-CANCELLED (some game-id) none none (some (get stake game)) none none)
     (ok true)
   )
 )
@@ -594,7 +629,9 @@
             (if (is-eq event-type EVENT-TIMEOUT-CLAIMED) "timeout-claimed"
               (if (is-eq event-type EVENT-PLAYER-REGISTERED) "player-registered"
                 (if (is-eq event-type EVENT-STATS-UPDATED) "stats-updated"
-                  "unknown"
+                  (if (is-eq event-type EVENT-GAME-CANCELLED) "game-cancelled"
+                    "unknown"
+                  )
                 )
               )
             )
